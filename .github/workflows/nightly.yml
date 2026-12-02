@@ -1,0 +1,81 @@
+name: Nightly release
+
+on:
+  schedule:
+    - cron: '23 8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    if: github.repository == 'Blockworked/Blockwork-nightly' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.dev.outputs.sha }}
+      tag: ${{ steps.dev.outputs.tag }}
+    steps:
+      - name: Resolve dev and check for an existing nightly
+        id: dev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha=$(gh api "repos/Blockworked/Blockwork/git/ref/heads/dev" --jq '.object.sha')
+          tag="nightly-${sha:0:12}"
+          if [ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)" = false ]; then
+            exit 0
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: source
+    if: needs.source.outputs.sha != ''
+    uses: Blockworked/Blockwork/.github/workflows/build-artifacts.yml@master
+    with:
+      nightly_sha: ${{ needs.source.outputs.sha }}
+
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Publish the complete set of nightly packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.source.outputs.sha }}
+          TAG: ${{ needs.source.outputs.tag }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          assets=()
+          for arch in x86_64 arm64; do
+            assets+=(
+              "release-artifacts/blockwork-windows-$arch-setup.exe"
+              "release-artifacts/blockwork-windows-$arch.zip"
+              "release-artifacts/blockwork-macos-$arch.app.zip"
+              "release-artifacts/blockwork-linux-$arch.AppImage"
+            )
+          done
+          for asset in "${assets[@]}"; do
+            test -s "$asset" || { echo "::error::Missing $asset"; exit 1; }
+          done
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null || true)" = true ]; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release create "$TAG" "${assets[@]}" --target "$WORKFLOW_SHA" \
+              --prerelease --latest=false --title "Blockwork nightly (${SHA:0:12})" \
+              --notes "Development build from [Blockwork dev](https://github.com/Blockworked/Blockwork/commit/$SHA)."
+          fi
